@@ -90,7 +90,9 @@ def _post(query):
             return j
         body = " ".join(r.text.split())[:150]
         print(f"      {host}: HTTP {r.status_code} {body!r}", flush=True)
-        if r.status_code in (504, 400):                  # timeout / too big
+        if r.status_code in (502, 503):                  # server at capacity: just wait
+            time.sleep(45); continue
+        if r.status_code in (504, 400):                  # query timed out -> too big
             raise TooHeavy(f"{host}: HTTP {r.status_code}")
         if r.status_code == 429:
             n429 += 1
@@ -218,6 +220,51 @@ def burn_polys(polys, g):
     return m
 
 
+# ------------------------------------------------- ESA WorldCover (no Overpass)
+WC_URL = ("https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/"
+          "ESA_WorldCover_10m_2021_v200_{t}_Map.tif")
+WC_SUB = 3              # sample the 10 m map 3x finer than the output pixel
+FOREST_FRAC = 0.5       # a 100 m cell is "forest" if >= this share is tree cover/mangrove
+                        # (water: ANY water in the cell, so thin rivers survive)
+
+
+def wc_tile_names(bb):
+    w, s, e, n = bb
+    names = []
+    for la in range(int(math.floor(s / 3)) * 3, int(math.ceil(n / 3)) * 3, 3):
+        for lo in range(int(math.floor(w / 3)) * 3, int(math.ceil(e / 3)) * 3, 3):
+            names.append(f"{'N' if la >= 0 else 'S'}{abs(la):02d}"
+                         f"{'E' if lo >= 0 else 'W'}{abs(lo):03d}")
+    return names
+
+
+def wc_classes_to_masks(fine, sub=WC_SUB, forest_frac=FOREST_FRAC):
+    """fine: class codes on a grid `sub` times finer than the output grid."""
+    r, c = fine.shape[0] // sub, fine.shape[1] // sub
+    blocks = lambda m: m[:r * sub, :c * sub].reshape(r, sub, c, sub)
+    water = blocks(fine == 80).any(axis=(1, 3))
+    forest = blocks((fine == 10) | (fine == 95)).mean(axis=(1, 3)) >= forest_frac
+    return water, forest
+
+
+def worldcover_masks(g, wc_dir=None):
+    import rasterio
+    from rasterio.warp import reproject, Resampling
+    from rasterio.transform import from_origin
+    fine = np.zeros((g.nrow * WC_SUB, g.ncol * WC_SUB), np.uint8)
+    tf = from_origin(g.ul[0], g.ul[1], PIXEL / WC_SUB, PIXEL / WC_SUB)
+    for t in wc_tile_names(g.bb):
+        src = (os.path.join(wc_dir, f"ESA_WorldCover_10m_2021_v200_{t}_Map.tif")
+               if wc_dir else WC_URL.format(t=t))
+        print(f"    WorldCover tile {t}", flush=True)
+        with rasterio.open(src) as ds:
+            tmp = np.zeros_like(fine)
+            reproject(rasterio.band(ds, 1), tmp, dst_transform=tf, dst_crs="EPSG:4326",
+                      resampling=Resampling.nearest, src_nodata=0, dst_nodata=0)
+        fine = np.where(fine == 0, tmp, fine)
+    return wc_classes_to_masks(fine)
+
+
 # ------------------------------------------------------------------ DEM
 def dem_mountain_mask(g, dem_dir=None):
     """Mountain = elevation > MOUNTAIN_ELEV_M  OR  local relief > MOUNTAIN_REL_M.
@@ -314,10 +361,10 @@ def write_geofences(path, zones, kinds, g):
         json.dump({"type": "FeatureCollection", "features": feats}, f)
 
 
-def run_city(name, bb, outdir, dem_dir):
+def run_city(name, bb, outdir, dem_dir, source="worldcover", wc_dir=None):
     g = Grid(bb)
     print(f"[{name}] grid {g.ncol} x {g.nrow} px, UL=({g.ul[0]}, {g.ul[1]})")
-    river, forest = osm_masks(g)
+    river, forest = worldcover_masks(g, wc_dir) if source == "worldcover" else osm_masks(g)
     mountain = dem_mountain_mask(g, dem_dir)
     print(f"    river px={river.sum()}  forest px={forest.sum()}  mountain px={mountain.sum()}")
     z, kinds = label_zones(river, forest, mountain)
@@ -359,7 +406,14 @@ def selftest(ref="/mnt/user-data/uploads/zones.tif"):
     sp = np.zeros((30, 30), bool); sp[10, 10] = True
     zs, ks = label_zones(sp, np.zeros_like(sp), np.zeros_like(sp))
     assert (zs > 0).all() and len(ks) == 1, ks
-    print("selftest OK (whole map covered, no 0s)")
+    assert wc_tile_names((103.60, 1.15, 104.10, 1.48)) == ["N00E102"]
+    assert wc_tile_names((113.83, 22.15, 114.45, 22.57)) == ["N21E111", "N21E114"]
+    assert wc_tile_names((115.40, 39.40, 117.50, 41.10)) == ["N39E114", "N39E117"]
+    f = np.zeros((6, 6), np.uint8); f[:3, :3] = 10; f[3:, 3:] = 80; f[0, 5] = 80
+    wtr, frs = wc_classes_to_masks(f, sub=3)
+    assert frs.tolist() == [[True, False], [False, False]]
+    assert wtr.tolist() == [[False, True], [False, True]]
+    print("selftest OK (whole map covered, no 0s; WorldCover mapping ok)")
 
 
 if __name__ == "__main__":
@@ -368,6 +422,9 @@ if __name__ == "__main__":
     ap.add_argument("--bbox", nargs=4, type=float, metavar=("W", "S", "E", "N"),
                     help="custom area; use with --city to set the output name")
     ap.add_argument("--out", default="out")
+    ap.add_argument("--source", choices=["worldcover", "osm"], default="worldcover",
+                    help="where rivers/water and forests come from (default: ESA WorldCover)")
+    ap.add_argument("--wc-dir", help="folder with downloaded WorldCover tiles (optional)")
     ap.add_argument("--dem-dir")
     ap.add_argument("--cache", default="osm_cache", help="folder for cached OSM answers")
     ap.add_argument("--selftest", action="store_true")
@@ -379,6 +436,6 @@ if __name__ == "__main__":
            ({a.city: CITIES[a.city]} if a.city else CITIES)
     for c, bb in todo.items():
         try:
-            run_city(c, bb, a.out, a.dem_dir)
+            run_city(c, bb, a.out, a.dem_dir, a.source, a.wc_dir)
         except Exception as e:
             print(f"[{c}] FAILED: {e}", file=sys.stderr)
